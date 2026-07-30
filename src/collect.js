@@ -2,7 +2,7 @@ import { chromium } from 'playwright';
 import { Document, HeadingLevel, Packer, Paragraph, TextRun } from 'docx';
 import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 const AUTH_PATH = '.auth/pinterest-state.json';
@@ -31,7 +31,8 @@ export async function collectPinterest(options) {
   console.log(`Limit: ${limit}`);
   console.log(`Output: ${path.resolve(outputDir)}`);
 
-  const browser = await chromium.launch({ headless: false });
+  const ownsBrowser = !options.browser;
+  const browser = options.browser || await chromium.launch({ headless: false });
   const context = await newContext(browser);
   const page = await context.newPage();
 
@@ -126,7 +127,10 @@ export async function collectPinterest(options) {
     return { topic, outputDir: path.resolve(outputDir), run };
   } finally {
     await context.storageState({ path: AUTH_PATH });
-    await browser.close();
+    await context.close();
+    if (ownsBrowser) {
+      await browser.close();
+    }
   }
 }
 
@@ -225,16 +229,32 @@ function slugify(value) {
 async function newContext(browser) {
   await mkdir(path.dirname(AUTH_PATH), { recursive: true });
 
-  try {
-    await readFile(AUTH_PATH);
+  const hasState = await fileExists(AUTH_PATH);
+  if (!hasState) {
     return browser.newContext({
+      viewport: { width: 1440, height: 1200 }
+    });
+  }
+
+  try {
+    return await browser.newContext({
       storageState: AUTH_PATH,
       viewport: { width: 1440, height: 1200 }
     });
-  } catch {
+  } catch (error) {
+    console.log(`Saved session is invalid, starting fresh: ${error.message}`);
     return browser.newContext({
       viewport: { width: 1440, height: 1200 }
     });
+  }
+}
+
+async function fileExists(filePath) {
+  try {
+    await readFile(filePath);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -262,41 +282,59 @@ async function appearsLoggedOut(page) {
 
 async function waitForLoginOrEnter(page) {
   const startedAt = Date.now();
-  const enter = waitForEnter();
+  const enterHandle = createEnterHandle();
 
-  while (Date.now() - startedAt < LOGIN_WAIT_TIMEOUT_MS) {
-    if (!(await appearsLoggedOut(page))) {
-      console.log('Login detected. Continuing collection...');
-      return;
+  try {
+    while (Date.now() - startedAt < LOGIN_WAIT_TIMEOUT_MS) {
+      if (!(await appearsLoggedOut(page))) {
+        console.log('Login detected. Continuing collection...');
+        return;
+      }
+
+      const result = await Promise.race([
+        enterHandle.promise.then(() => 'enter'),
+        page.waitForTimeout(LOGIN_CHECK_INTERVAL_MS).then(() => 'timeout')
+      ]);
+
+      if (result === 'enter') {
+        console.log('Continuing after Enter...');
+        return;
+      }
     }
 
-    const result = await Promise.race([
-      enter.then(() => 'enter'),
-      page.waitForTimeout(LOGIN_CHECK_INTERVAL_MS).then(() => 'timeout')
-    ]);
-
-    if (result === 'enter') {
-      console.log('Continuing after Enter...');
-      return;
-    }
+    throw new Error('Timed out waiting for Pinterest login. Run the command again after logging in.');
+  } finally {
+    enterHandle.cancel();
   }
-
-  throw new Error('Timed out waiting for Pinterest login. Run the command again after logging in.');
 }
 
-function waitForEnter() {
-  return new Promise((resolve) => {
-    if (!process.stdin.isTTY) {
-      return;
-    }
+function createEnterHandle() {
+  if (!process.stdin.isTTY) {
+    return { promise: new Promise(() => {}), cancel() {} };
+  }
 
-    process.stdin.setEncoding('utf8');
-    process.stdin.resume();
-    process.stdin.once('data', () => {
-      process.stdin.pause();
-      resolve();
-    });
+  process.stdin.setEncoding('utf8');
+  process.stdin.resume();
+
+  let resolveFn;
+  const promise = new Promise((resolve) => {
+    resolveFn = resolve;
   });
+
+  const onData = () => {
+    process.stdin.pause();
+    resolveFn();
+  };
+
+  process.stdin.once('data', onData);
+
+  return {
+    promise,
+    cancel() {
+      process.stdin.removeListener('data', onData);
+      process.stdin.pause();
+    }
+  };
 }
 
 async function collectCandidates(page, settings) {
@@ -405,8 +443,18 @@ function toOriginalUrl(imageUrl) {
 }
 
 async function verifyImageUrl(url) {
+  const head = await probeImage(url, 'HEAD');
+  if (head.ok) {
+    return head;
+  }
+
+  // 某些 CDN/服务器不支持 HEAD（返回 405/403），回退到 GET
+  return probeImage(url, 'GET');
+}
+
+async function probeImage(url, method) {
   try {
-    const response = await fetch(url, { method: 'HEAD', redirect: 'follow' });
+    const response = await fetch(url, { method, redirect: 'follow' });
     const contentType = response.headers.get('content-type') || '';
     return {
       ok: response.ok && contentType.startsWith('image/'),
@@ -418,6 +466,7 @@ async function verifyImageUrl(url) {
 }
 
 async function downloadImage(url, filePath) {
+  let writable;
   try {
     const response = await fetch(url);
     if (!response.ok || !response.body) {
@@ -426,7 +475,7 @@ async function downloadImage(url, filePath) {
 
     const hash = createHash('sha256');
     let bytes = 0;
-    const writable = createWriteStream(filePath);
+    writable = createWriteStream(filePath);
     const reader = response.body.getReader();
 
     while (true) {
@@ -449,7 +498,19 @@ async function downloadImage(url, filePath) {
 
     return { ok: true, bytes, sha256: hash.digest('hex') };
   } catch {
+    if (writable) {
+      writable.destroy();
+    }
+    await safeUnlink(filePath);
     return { ok: false };
+  }
+}
+
+async function safeUnlink(filePath) {
+  try {
+    await unlink(filePath);
+  } catch {
+    // 文件可能不存在，忽略错误
   }
 }
 

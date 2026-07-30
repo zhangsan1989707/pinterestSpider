@@ -1,11 +1,14 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { chromium } from 'playwright';
 import { collectPinterest, parseArgs } from './collect.js';
 
 const TOPIC_INDEX_PATH = 'outputs/topic-index.json';
 const DEFAULT_LIMIT_TOPICS = 5;
 const DEFAULT_IMAGES_PER_TOPIC = 30;
 const DEFAULT_SKIP_DAYS = 7;
+const FIRECRAWL_TIMEOUT_MS = 25000;
+const FIRECRAWL_RETRIES = 3;
 
 async function main() {
   await loadDotEnv();
@@ -47,16 +50,27 @@ async function main() {
     return;
   }
 
-  for (const topic of selected) {
-    console.log('');
-    console.log(`Collecting topic: ${topic.topic}`);
-    const result = await collectPinterest({
-      topic: topic.topic,
-      limit: String(imagesPerTopic)
-    });
+  const browser = await chromium.launch({ headless: false });
 
-    updateTopicIndex(index, topic, result);
-    await writeTopicIndex(index);
+  try {
+    for (const topic of selected) {
+      console.log('');
+      console.log(`Collecting topic: ${topic.topic}`);
+      try {
+        const result = await collectPinterest({
+          topic: topic.topic,
+          limit: String(imagesPerTopic),
+          browser
+        });
+
+        updateTopicIndex(index, topic, result);
+      } catch (error) {
+        console.error(`Failed to collect topic "${topic.topic}": ${error.message}`);
+      }
+      await writeTopicIndex(index);
+    }
+  } finally {
+    await browser.close();
   }
 }
 
@@ -80,15 +94,23 @@ async function loadDotEnv() {
 }
 
 async function discoverTopics(apiKey, category, limit) {
+  const year = new Date().getFullYear();
   const queries = [
     `site:trends.pinterest.com ${category} Pinterest trends`,
     `site:business.pinterest.com pinterest predicts ${category}`,
-    `Pinterest ${category} trends 2026 aesthetic ideas`
+    `Pinterest ${category} trends ${year} aesthetic ideas`
   ];
   const found = [];
 
   for (const query of queries) {
-    const results = await firecrawlSearch(apiKey, query);
+    let results = [];
+    try {
+      results = await firecrawlSearch(apiKey, query);
+    } catch (error) {
+      console.log(`Search failed for this query: ${error.message}`);
+      continue;
+    }
+
     for (const item of results) {
       for (const topic of topicsFromResult(item, category)) {
         found.push({
@@ -105,34 +127,63 @@ async function discoverTopics(apiKey, category, limit) {
     }
   }
 
-  return uniqueTopics(found).slice(0, limit);
+  const unique = uniqueTopics(found);
+  if (unique.length > 0) {
+    return unique.slice(0, limit);
+  }
+
+  console.log('Firecrawl search did not return usable topics. Using local fallback topics.');
+  return fallbackTopics(category).slice(0, limit);
 }
 
 async function firecrawlSearch(apiKey, query) {
   console.log(`Searching trends: ${query}`);
-  const response = await fetch('https://api.firecrawl.dev/v1/search', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      query,
-      limit: 8,
-      scrapeOptions: {
-        formats: ['markdown'],
-        onlyMainContent: true
-      }
-    })
-  });
+  let lastError;
 
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`Firecrawl search failed: ${response.status} ${body}`);
+  for (let attempt = 1; attempt <= FIRECRAWL_RETRIES; attempt += 1) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), FIRECRAWL_TIMEOUT_MS);
+
+    try {
+      const response = await fetch('https://api.firecrawl.dev/v1/search', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          query,
+          limit: 8,
+          scrapeOptions: {
+            formats: ['markdown'],
+            onlyMainContent: true
+          }
+        }),
+        signal: controller.signal
+      });
+
+      clearTimeout(timeout);
+
+      if (!response.ok) {
+        const body = await response.text();
+        throw new Error(`Firecrawl search failed: ${response.status} ${body}`);
+      }
+
+      const payload = await response.json();
+      return Array.isArray(payload.data) ? payload.data : [];
+    } catch (error) {
+      clearTimeout(timeout);
+      lastError = error;
+      const reason = error.cause?.message || error.message || String(error);
+      console.log(`Firecrawl attempt ${attempt}/${FIRECRAWL_RETRIES} failed: ${reason}`);
+
+      if (attempt < FIRECRAWL_RETRIES) {
+        await delay(1500 * attempt);
+      }
+    }
   }
 
-  const payload = await response.json();
-  return Array.isArray(payload.data) ? payload.data : [];
+  throw lastError;
 }
 
 function topicsFromResult(item, category) {
@@ -192,10 +243,12 @@ function topicFromUrl(url, category) {
 }
 
 function cleanTopic(value, category) {
+  const currentYear = String(new Date().getFullYear());
   return String(value || '')
     .replace(/^[#*\-\d.\s]+/, '')
     .replace(/["“”'`]/g, '')
-    .replace(/\b(Pinterest|Predicts|trends?|ideas?|searches|popular|official|guide|report|2026)\b/gi, '')
+    .replace(/\b(Pinterest|Predicts|trends?|ideas?|searches|popular|official|guide|report)\b/gi, '')
+    .replace(new RegExp(`\\b${currentYear}\\b`, 'g'), '')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 80) || category;
@@ -233,6 +286,55 @@ function uniqueTopics(items) {
   }
 
   return output;
+}
+
+function fallbackTopics(category) {
+  const normalized = category.toLowerCase();
+  const presets = {
+    wallpaper: [
+      'labubu wallpaper',
+      'summer wallpaper aesthetic',
+      'pink pilates princess wallpaper',
+      'coquette wallpaper',
+      'jellycat wallpaper',
+      'chrome heart wallpaper',
+      'clean girl wallpaper',
+      'dopamine decor wallpaper',
+      'matcha green wallpaper'
+    ],
+    beauty: [
+      'summer shimmer makeup',
+      'pistachio nails',
+      'cherry cola lips',
+      'clean girl makeup',
+      'coquette nails'
+    ],
+    outfit: [
+      'festival looks',
+      'poet core outfit',
+      'vamp romantic outfit',
+      'coastal summer outfit',
+      'office siren outfit'
+    ]
+  };
+  const list = presets[normalized] || [
+    `${category} aesthetic`,
+    `${category} inspiration`,
+    `${category} ideas`,
+    `${category} moodboard`,
+    `${category} style`
+  ];
+
+  return list.map((topic) => ({
+    topic,
+    category,
+    sourceUrl: '',
+    sourceTitle: 'local fallback'
+  }));
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function selectFreshTopics(topics, index, settings) {
@@ -302,6 +404,10 @@ function topicKey(topic) {
 }
 
 function numberOption(value, fallback) {
+  if (!value) {
+    return fallback;
+  }
+
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
